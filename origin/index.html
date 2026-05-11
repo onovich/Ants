@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>🐜 真实蚁群模拟器 (移动版)</title>
+    <style>
+        :root {
+            --primary: #4CAF50;
+            --bg-color: #111;
+            --panel-bg: rgba(20, 20, 20, 0.85);
+            --text: #eee;
+        }
+
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: var(--bg-color);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            overflow: hidden;
+            /* 阻止移动端默认的滑动返回、双击缩放等行为 */
+            touch-action: none; 
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        /* 游戏画布 */
+        #gameCanvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            /* 不再使用固定尺寸+object-fit，而是让JS动态设置大小 */
+        }
+
+        /* 顶部状态栏 */
+        #top-bar {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            padding: 10px 15px;
+            box-sizing: border-box;
+            display: flex;
+            justify-content: space-between;
+            background: linear-gradient(to bottom, rgba(0,0,0,0.8) 0%, rgba(0,0,0,0) 100%);
+            pointer-events: none;
+            font-size: 0.85rem;
+            text-shadow: 1px 1px 2px black;
+        }
+
+        .stat-item {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .stat-value {
+            font-weight: bold;
+            font-size: 1.1rem;
+            color: #4db8ff;
+        }
+
+        /* 底部工具栏 (适合拇指操作) */
+        #bottom-panel {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            background: var(--panel-bg);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border-top: 1px solid rgba(255,255,255,0.1);
+            padding-bottom: env(safe-area-inset-bottom); /* 适配iPhone底部小白条 */
+        }
+
+        .toolbar {
+            display: flex;
+            overflow-x: auto;
+            padding: 12px 15px;
+            gap: 12px;
+            /* 隐藏滚动条但保留滚动功能 */
+            scrollbar-width: none; 
+            -ms-overflow-style: none;
+        }
+        .toolbar::-webkit-scrollbar {
+            display: none;
+        }
+
+        button {
+            flex: 0 0 auto;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            padding: 10px 16px;
+            border-radius: 20px;
+            font-size: 0.95rem;
+            white-space: nowrap;
+            transition: all 0.2s;
+            /* 优化触摸体验 */
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        button.active {
+            background: var(--primary);
+            border-color: #81c784;
+            box-shadow: 0 0 10px rgba(76, 175, 80, 0.3);
+            font-weight: bold;
+        }
+
+        /* 离屏画布 */
+        #terrainCanvas {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+
+    <canvas id="gameCanvas"></canvas>
+    <canvas id="terrainCanvas"></canvas>
+
+    <!-- 顶部状态栏 -->
+    <div id="top-bar">
+        <div class="stat-item">
+            <span class="stat-value" id="stat-ants">0</span>
+            <span>工蚁数量</span>
+        </div>
+        <div class="stat-item">
+            <span class="stat-value" id="stat-food" style="color:#66bb6a">0</span>
+            <span>巢穴存粮</span>
+        </div>
+        <div class="stat-item">
+            <span class="stat-value" id="stat-queen" style="color:#ffb74d">正常</span>
+            <span>蚁后状态</span>
+        </div>
+    </div>
+
+    <!-- 底部操作栏 -->
+    <div id="bottom-panel">
+        <div class="toolbar">
+            <button id="tool-food" class="active" onclick="setTool('food')">🍎 投放食物</button>
+            <button id="tool-dig" onclick="setTool('dig')">⛏️ 挖掘泥土</button>
+            <button id="tool-dirt" onclick="setTool('dirt')">🪨 填埋泥土</button>
+            <button id="tool-ant" onclick="setTool('ant')">➕ 孵化蚂蚁</button>
+            <button id="toggle-phero" onclick="togglePheromones()">👁️ 显隐信息素</button>
+        </div>
+    </div>
+
+<script>
+    // --- 核心配置与状态 ---
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const terrainCanvas = document.getElementById('terrainCanvas');
+    const terrainCtx = terrainCanvas.getContext('2d');
+
+    // 动态分辨率设置 (基于设备宽高)
+    let SIM_WIDTH, SIM_HEIGHT;
+    let COLS, ROWS;
+    const CELL_SIZE = 4; // 网格精度
+
+    const TYPE_AIR = 0;
+    const TYPE_DIRT = 1;
+
+    // 内存数据结构声明 (在 resize 中初始化)
+    let grid, foodGrid, pheroFood, pheroNext, homeDist;
+
+    // 实体
+    let ants = [];
+    let queen = {
+        x: 0, y: 0,
+        food: 30, // 初始存粮高一点，方便手机端观察繁衍
+        size: 8,
+        angle: Math.PI / 2
+    };
+
+    // 模拟器参数
+    const ANT_SPEED = 1.0; // 稍微调慢一点方便在手机小屏幕上观察
+    const TURN_SPEED = 0.25;
+    const SENSOR_DIST = 10;
+    const SENSOR_ANGLE = 0.6; 
+    const WANDER_STRENGTH = 0.3;
+    const PHERO_EVAPORATION = 0.985; // 稍微加快挥发，减轻渲染压力
+    const MAX_ANTS = 350; // 手机端稍微限制一下最大数量，防止发热卡顿
+
+    // 交互状态
+    let currentTool = 'food';
+    let isDrawing = false;
+    let touchX = -1;
+    let touchY = -1;
+    let showPheromones = false;
+    let lastTime = performance.now();
+    let frameSkip = 0; // 用于跳帧优化
+
+    // --- 窗口适配与初始化 ---
+    function resizeAndInit() {
+        // 获取实际可用屏幕尺寸
+        SIM_WIDTH = window.innerWidth;
+        SIM_HEIGHT = window.innerHeight;
+        
+        // 应对高DPI屏幕模糊问题 (视情况开启，全屏像素级渲染可能较耗性能)
+        // 针对像素级模拟，这里保持1:1像素映射即可，通过 CELL_SIZE 控制粗细
+        canvas.width = SIM_WIDTH;
+        canvas.height = SIM_HEIGHT;
+        terrainCanvas.width = SIM_WIDTH;
+        terrainCanvas.height = SIM_HEIGHT;
+
+        COLS = Math.floor(SIM_WIDTH / CELL_SIZE);
+        ROWS = Math.floor(SIM_HEIGHT / CELL_SIZE);
+
+        // 初始化内存数组
+        grid = new Uint8Array(COLS * ROWS);
+        foodGrid = new Uint8Array(COLS * ROWS);
+        pheroFood = new Float32Array(COLS * ROWS);
+        pheroNext = new Float32Array(COLS * ROWS);
+        homeDist = new Int32Array(COLS * ROWS);
+
+        // 清空蚂蚁
+        ants = [];
+
+        initWorld();
+    }
+
+    function initWorld() {
+        // 1. 生成地形
+        terrainCtx.fillStyle = '#87CEEB'; 
+        terrainCtx.fillRect(0, 0, SIM_WIDTH, SIM_HEIGHT);
+
+        // 地表高度自适应屏幕高度，大概在屏幕上方的 1/5 处
+        const surfaceY = Math.floor(ROWS * 0.2); 
+        
+        for (let y = 0; y < ROWS; y++) {
+            for (let x = 0; x < COLS; x++) {
+                let idx = y * COLS + x;
+                // 添加起伏地表
+                let currentSurfaceY = surfaceY + Math.sin(x * 0.2) * 2 + Math.sin(x * 0.05) * 4;
+                
+                if (y > currentSurfaceY) {
+                    grid[idx] = TYPE_DIRT;
+                    drawCell(x, y); 
+                } else {
+                    grid[idx] = TYPE_AIR;
+                }
+            }
+        }
+
+        // 2. 挖掘初始蚁巢 (在屏幕中央略偏上)
+        let qX = Math.floor(COLS / 2);
+        let qY = surfaceY + Math.floor(ROWS * 0.15);
+        queen.x = qX * CELL_SIZE;
+        queen.y = qY * CELL_SIZE;
+
+        // 垂直主通道
+        for (let y = surfaceY; y <= qY; y++) {
+            for (let x = qX - 1; x <= qX + 1; x++) {
+                setCell(x, y, TYPE_AIR);
+            }
+        }
+        // 蚁后房间
+        let roomRadius = 5;
+        for (let y = qY - roomRadius; y <= qY + roomRadius; y++) {
+            for (let x = qX - roomRadius; x <= qX + roomRadius; x++) {
+                if ((x-qX)*(x-qX) + (y-qY)*(y-qY) <= roomRadius*roomRadius) {
+                    setCell(x, y, TYPE_AIR);
+                }
+            }
+        }
+
+        // 3. 计算回家路径
+        updateHomeBFS();
+
+        // 4. 初始蚂蚁
+        for (let i = 0; i < 20; i++) {
+            spawnAnt();
+        }
+
+        // 5. 在地表随机散落初始食物
+        for(let i = 0; i < 30; i++) {
+            let fx = Math.floor(Math.random() * COLS);
+            let fy = surfaceY - 2 - Math.floor(Math.random() * 4);
+            setFood(fx, fy, 255);
+            setFood(fx+1, fy, 255);
+            setFood(fx, fy+1, 255);
+            setFood(fx+1, fy+1, 255);
+        }
+    }
+
+    // --- 渲染与数据辅助方法 ---
+    function drawCell(x, y) {
+        if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+        let idx = y * COLS + x;
+        let type = grid[idx];
+        let food = foodGrid[idx];
+
+        terrainCtx.clearRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+
+        if (food > 0) {
+            // 食物 (苹果绿)
+            terrainCtx.fillStyle = '#66bb6a'; 
+            terrainCtx.fillRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+        } else if (type === TYPE_DIRT) {
+            // 泥土带一点渐变颜色
+            let darkness = (Math.sin(x*12.3 + y*67.8) * 0.1 + 0.9);
+            let depthFactor = Math.min(1, y / ROWS); 
+            // 越深土越暗红
+            let r = Math.floor(100 * darkness * (1 - depthFactor*0.3));
+            let g = Math.floor(65 * darkness * (1 - depthFactor*0.5));
+            let b = Math.floor(45 * darkness * (1 - depthFactor*0.5));
+            terrainCtx.fillStyle = `rgb(${r},${g},${b})`;
+            terrainCtx.fillRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+        } else {
+            // 空气/地下背景
+            let depth = y / ROWS; 
+            terrainCtx.fillStyle = `rgba(20, 15, 10, ${0.15 + depth * 0.8})`; 
+            terrainCtx.fillRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+        }
+    }
+
+    function setCell(x, y, type) {
+        if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+        grid[y * COLS + x] = type;
+        drawCell(x, y);
+    }
+
+    function setFood(x, y, amount) {
+        if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+        if (grid[y * COLS + x] === TYPE_DIRT) return;
+        foodGrid[y * COLS + x] = amount;
+        drawCell(x, y);
+    }
+
+    function getGridVal(array, xPix, yPix) {
+        let x = Math.floor(xPix / CELL_SIZE);
+        let y = Math.floor(yPix / CELL_SIZE);
+        if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return 0;
+        return array[y * COLS + x];
+    }
+
+    // --- 寻路系统 (BFS) ---
+    function updateHomeBFS() {
+        homeDist.fill(999999);
+        // 使用普通数组做队列，避免在手机端创建巨大的 TypedArray 造成内存毛刺
+        let qX = [], qY = []; 
+        let gridQX = Math.floor(queen.x / CELL_SIZE);
+        let gridQY = Math.floor(queen.y / CELL_SIZE);
+
+        qX.push(gridQX); qY.push(gridQY);
+        homeDist[gridQY * COLS + gridQX] = 0;
+
+        const dx = [0, 1, 0, -1, 1, 1, -1, -1];
+        const dy = [-1, 0, 1, 0, -1, 1, -1, 1];
+
+        let head = 0;
+        while (head < qX.length) {
+            let cx = qX[head];
+            let cy = qY[head];
+            head++;
+            let cd = homeDist[cy * COLS + cx];
+
+            for (let i = 0; i < 8; i++) {
+                let nx = cx + dx[i];
+                let ny = cy + dy[i];
+                if (nx >= 0 && nx < COLS && ny >= 0 && ny < ROWS) {
+                    let idx = ny * COLS + nx;
+                    if (grid[idx] === TYPE_AIR && homeDist[idx] > cd + 1) {
+                        homeDist[idx] = cd + 1;
+                        qX.push(nx); qY.push(ny);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 蚂蚁逻辑 ---
+    function spawnAnt() {
+        if (ants.length >= MAX_ANTS) return;
+        ants.push({
+            x: queen.x + (Math.random()-0.5)*8,
+            y: queen.y + (Math.random()-0.5)*8,
+            angle: Math.random() * Math.PI * 2,
+            hasFood: false,
+            wiggle: 0
+        });
+    }
+
+    function updateAnts() {
+        let dugThisFrame = false;
+
+        for (let i = 0; i < ants.length; i++) {
+            let a = ants[i];
+            
+            let fX = a.x + Math.cos(a.angle) * SENSOR_DIST;
+            let fY = a.y + Math.sin(a.angle) * SENSOR_DIST;
+            let lX = a.x + Math.cos(a.angle - SENSOR_ANGLE) * SENSOR_DIST;
+            let lY = a.y + Math.sin(a.angle - SENSOR_ANGLE) * SENSOR_DIST;
+            let rX = a.x + Math.cos(a.angle + SENSOR_ANGLE) * SENSOR_DIST;
+            let rY = a.y + Math.sin(a.angle + SENSOR_ANGLE) * SENSOR_DIST;
+
+            let gridX = Math.floor(a.x / CELL_SIZE);
+            let gridY = Math.floor(a.y / CELL_SIZE);
+            let antIdx = gridY * COLS + gridX;
+
+            if (a.hasFood) {
+                // 回家
+                if (gridX >= 0 && gridX < COLS && gridY >= 0 && gridY < ROWS) {
+                    pheroFood[antIdx] = Math.min(255, pheroFood[antIdx] + 60);
+                }
+
+                let dF = getGridVal(homeDist, fX, fY) || 999999;
+                let dL = getGridVal(homeDist, lX, lY) || 999999;
+                let dR = getGridVal(homeDist, rX, rY) || 999999;
+
+                if (dF <= dL && dF <= dR) { } 
+                else if (dL < dR) { a.angle -= TURN_SPEED; } 
+                else if (dR < dL) { a.angle += TURN_SPEED; } 
+                else { a.angle += (Math.random() - 0.5) * WANDER_STRENGTH; }
+
+                let distToQueen = Math.abs(a.x - queen.x) + Math.abs(a.y - queen.y); // 曼哈顿距离更省性能
+                if (distToQueen < 20) {
+                    a.hasFood = false;
+                    a.angle += Math.PI; 
+                    queen.food += 1;
+                }
+
+            } else {
+                // 找食物
+                let pF = getGridVal(pheroFood, fX, fY);
+                let pL = getGridVal(pheroFood, lX, lY);
+                let pR = getGridVal(pheroFood, rX, rY);
+
+                if (pF === 0 && pL === 0 && pR === 0) {
+                    a.angle += (Math.random() - 0.5) * WANDER_STRENGTH;
+                } else {
+                    if (pF >= pL && pF >= pR) { }
+                    else if (pL > pR) { a.angle -= TURN_SPEED; }
+                    else { a.angle += TURN_SPEED; }
+                }
+
+                let fAmt = getGridVal(foodGrid, a.x, a.y);
+                if (fAmt > 0 && gridX >=0 && gridX < COLS && gridY >=0 && gridY < ROWS) {
+                    a.hasFood = true;
+                    a.angle += Math.PI; 
+                    foodGrid[antIdx] -= 15; // 手机端一次拿走多一点
+                    if (foodGrid[antIdx] < 0) foodGrid[antIdx] = 0;
+                    drawCell(gridX, gridY);
+                }
+            }
+
+            // 移动与挖掘
+            let nextX = a.x + Math.cos(a.angle) * ANT_SPEED;
+            let nextY = a.y + Math.sin(a.angle) * ANT_SPEED;
+            let nGridX = Math.floor(nextX / CELL_SIZE);
+            let nGridY = Math.floor(nextY / CELL_SIZE);
+
+            if (nGridX <= 1 || nGridX >= COLS-2 || nGridY <= 1 || nGridY >= ROWS-2) {
+                a.angle += Math.PI;
+                continue;
+            }
+
+            let nType = grid[nGridY * COLS + nGridX];
+            
+            if (nType === TYPE_DIRT) {
+                if (!a.hasFood && Math.random() < 0.015) { // 稍微提高挖掘概率
+                    setCell(nGridX, nGridY, TYPE_AIR);
+                    setCell(nGridX+1, nGridY, TYPE_AIR);
+                    setCell(nGridX-1, nGridY, TYPE_AIR);
+                    setCell(nGridX, nGridY+1, TYPE_AIR);
+                    dugThisFrame = true;
+                    a.angle += Math.PI; 
+                } else {
+                    a.angle += (Math.random() > 0.5 ? 1 : -1) * (Math.PI / 2 + Math.random()*0.5);
+                }
+            } else {
+                a.x = nextX;
+                a.y = nextY;
+            }
+            
+            a.wiggle += 0.6;
+        }
+
+        if (dugThisFrame) {
+            updateHomeBFS();
+        }
+    }
+
+    // --- 信息素更新 ---
+    function updatePheromones() {
+        // 手机端优化：只隔帧更新信息素，视觉影响很小但省了一半算力
+        frameSkip = (frameSkip + 1) % 2;
+        if (frameSkip !== 0) return;
+
+        for (let y = 1; y < ROWS - 1; y++) {
+            for (let x = 1; x < COLS - 1; x++) {
+                let idx = y * COLS + x;
+                
+                if (grid[idx] === TYPE_DIRT) {
+                    pheroNext[idx] = 0;
+                    continue;
+                }
+                
+                // 简化卷积计算
+                let sum = pheroFood[idx]*0.4 + 
+                          pheroFood[idx - 1]*0.15 + pheroFood[idx + 1]*0.15 +
+                          pheroFood[idx - COLS]*0.15 + pheroFood[idx + COLS]*0.15;
+                
+                pheroNext[idx] = sum * PHERO_EVAPORATION;
+                if (pheroNext[idx] < 0.5) pheroNext[idx] = 0; 
+            }
+        }
+        
+        let temp = pheroFood;
+        pheroFood = pheroNext;
+        pheroNext = temp;
+    }
+
+    // --- 绘制 ---
+    function draw() {
+        ctx.drawImage(terrainCanvas, 0, 0);
+
+        if (showPheromones) {
+            ctx.fillStyle = 'rgba(255, 80, 0, 0.4)';
+            for (let y = 0; y < ROWS; y++) {
+                for (let x = 0; x < COLS; x++) {
+                    let val = pheroFood[y * COLS + x];
+                    if (val > 2) {
+                        // 在手机上固定透明度渲染更快
+                        ctx.fillRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+                    }
+                }
+            }
+        }
+
+        // 绘制蚁后
+        ctx.save();
+        ctx.translate(queen.x, queen.y);
+        ctx.rotate(queen.angle);
+        
+        ctx.fillStyle = '#422'; 
+        ctx.beginPath(); ctx.arc(queen.size/2, 0, queen.size*0.4, 0, Math.PI*2); ctx.fill();
+        ctx.beginPath(); ctx.arc(-queen.size/4, 0, queen.size*0.5, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#211'; 
+        ctx.beginPath(); ctx.arc(-queen.size*1.3, 0, queen.size, 0, Math.PI*2); ctx.fill();
+        ctx.restore();
+
+        // 绘制工蚁 (针对手机像素优化，使用方块和简单线条替代复杂圆弧画法，提升性能)
+        for (let i = 0; i < ants.length; i++) {
+            let a = ants[i];
+            ctx.save();
+            ctx.translate(a.x, a.y);
+            let visualAngle = a.angle + Math.sin(a.wiggle) * 0.15;
+            ctx.rotate(visualAngle);
+
+            // 用fillRect画蚂蚁身体，在小屏幕上性能更好且看不出差别
+            ctx.fillStyle = '#111';
+            ctx.fillRect(-3, -1, 4, 2); // 腹
+            ctx.fillRect(1, -1, 2, 2);  // 头
+
+            if (a.hasFood) {
+                ctx.fillStyle = '#66bb6a';
+                ctx.fillRect(3, -1, 2, 2);
+            }
+
+            ctx.restore();
+        }
+
+        // 触摸反馈圈
+        if (touchX > 0 && touchY > 0 && isDrawing) {
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+            ctx.lineWidth = 2;
+            let radius = currentTool === 'ant' ? 10 : 25; 
+            ctx.beginPath();
+            ctx.arc(touchX, touchY, radius, 0, Math.PI*2);
+            ctx.stroke();
+        }
+    }
+
+    // --- 主循环 ---
+    function loop(time) {
+        if (time - lastTime >= 1000) {
+            lastTime = time;
+            document.getElementById('stat-ants').innerText = ants.length + (ants.length >= MAX_ANTS ? "(满)" : "");
+            document.getElementById('stat-food').innerText = queen.food;
+            
+            let statusStr = "饥饿";
+            let qColor = "#ffb74d"; // 橙色
+            if (queen.food > 15) { statusStr = "产卵中"; qColor = "#4dd0e1"; }
+            else if (queen.food > 0) { statusStr = "正常"; qColor = "#fff"; }
+            
+            document.getElementById('stat-queen').innerText = statusStr;
+            document.getElementById('stat-queen').style.color = qColor;
+
+            // 繁衍
+            if (queen.food >= 12 && ants.length < MAX_ANTS) {
+                queen.food -= 10;
+                spawnAnt();
+                spawnAnt(); // 手机端加快节奏，一次生两只
+            }
+        }
+
+        updatePheromones();
+        updateAnts();
+        handleInteraction();
+        draw();
+
+        requestAnimationFrame(loop);
+    }
+
+    // --- 触控/交互处理 ---
+    window.setTool = function(tool) {
+        currentTool = tool;
+        document.querySelectorAll('.toolbar button').forEach(b => b.classList.remove('active'));
+        document.getElementById('tool-' + tool).classList.add('active');
+    };
+
+    window.togglePheromones = function() {
+        showPheromones = !showPheromones;
+        let btn = document.getElementById('toggle-phero');
+        if(showPheromones) {
+            btn.classList.add('active');
+        } else {
+            btn.classList.remove('active');
+        }
+    };
+
+    // 统筹鼠标和触摸事件
+    function updatePos(clientX, clientY) {
+        // 减去画布的边距(如果有)
+        let rect = canvas.getBoundingClientRect();
+        touchX = clientX - rect.left;
+        touchY = clientY - rect.top;
+    }
+
+    function handleStart(e) {
+        if(e.target !== canvas) return; // 防止点击UI时触发
+        e.preventDefault();
+        isDrawing = true;
+        let clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        let clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        updatePos(clientX, clientY);
+
+        if (currentTool === 'ant') {
+            spawnAntAtCursor();
+        }
+    }
+
+    function handleMove(e) {
+        if (!isDrawing) return;
+        e.preventDefault();
+        let clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        let clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        updatePos(clientX, clientY);
+    }
+
+    function handleEnd(e) {
+        isDrawing = false;
+        touchX = -1;
+        touchY = -1;
+    }
+
+    function spawnAntAtCursor() {
+        if (ants.length >= MAX_ANTS) return;
+        ants.push({
+            x: touchX,
+            y: touchY,
+            angle: Math.random() * Math.PI * 2,
+            hasFood: false,
+            wiggle: 0
+        });
+    }
+
+    // 绑定触摸事件
+    canvas.addEventListener('touchstart', handleStart, {passive: false});
+    canvas.addEventListener('touchmove', handleMove, {passive: false});
+    canvas.addEventListener('touchend', handleEnd);
+    canvas.addEventListener('touchcancel', handleEnd);
+
+    // 保留鼠标事件以防在PC上查看
+    canvas.addEventListener('mousedown', handleStart);
+    canvas.addEventListener('mousemove', handleMove);
+    canvas.addEventListener('mouseup', handleEnd);
+    canvas.addEventListener('mouseleave', handleEnd);
+
+    function handleInteraction() {
+        if (!isDrawing || touchX < 0 || touchY < 0) return;
+        
+        let gX = Math.floor(touchX / CELL_SIZE);
+        let gY = Math.floor(touchY / CELL_SIZE);
+        let radius = 4; // 手机端手指比较粗，增加涂抹半径
+
+        let changedGrid = false;
+
+        for (let y = gY - radius; y <= gY + radius; y++) {
+            for (let x = gX - radius; x <= gX + radius; x++) {
+                if ((x-gX)*(x-gX) + (y-gY)*(y-gY) <= radius*radius) {
+                    if (currentTool === 'food') {
+                        setFood(x, y, 255);
+                    } else if (currentTool === 'dig') {
+                        if (getGridVal(grid, x*CELL_SIZE, y*CELL_SIZE) === TYPE_DIRT) {
+                            setCell(x, y, TYPE_AIR);
+                            changedGrid = true;
+                        }
+                    } else if (currentTool === 'dirt') {
+                        // 保护蚁后防卡死
+                        let distToQ = Math.abs(x*CELL_SIZE - queen.x) + Math.abs(y*CELL_SIZE - queen.y);
+                        if (distToQ > 30) {
+                            setCell(x, y, TYPE_DIRT);
+                            if (x>=0 && x<COLS && y>=0 && y<ROWS) {
+                                foodGrid[y*COLS + x] = 0;
+                                pheroFood[y*COLS + x] = 0;
+                            }
+                            changedGrid = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (changedGrid) {
+            updateHomeBFS();
+        }
+    }
+
+    // --- 启动逻辑 ---
+    // 监听屏幕旋转或窗口改变
+    window.addEventListener('resize', () => {
+        // 使用防抖处理 resize 提升体验
+        clearTimeout(window.resizeTimer);
+        window.resizeTimer = setTimeout(resizeAndInit, 300);
+    });
+
+    // 首次启动
+    resizeAndInit();
+    requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
